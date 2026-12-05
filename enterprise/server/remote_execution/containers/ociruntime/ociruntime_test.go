@@ -216,6 +216,10 @@ func TestRun(t *testing.T) {
 	buildRoot := testfs.MakeTempDir(t)
 	cacheRoot := testfs.MakeTempDir(t)
 
+	flags.Set(t, "executor.oci.apparmor_profile", "codex-probe-missing-profile")
+	_, err := ociruntime.NewProvider(env, buildRoot, cacheRoot)
+	require.ErrorContains(t, err, "not loaded in enforce mode")
+	flags.Set(t, "executor.oci.apparmor_profile", "docker-default")
 	provider, err := ociruntime.NewProvider(env, buildRoot, cacheRoot)
 	require.NoError(t, err)
 	wd := testfs.MakeDirAll(t, buildRoot, "work")
@@ -237,6 +241,7 @@ func TestRun(t *testing.T) {
 		Arguments: []string{"sh", "-c", `
 			echo "$GREETING $(cat input.txt)!"
 			touch output.txt
+			cat /proc/self/attr/current
 		`},
 		EnvironmentVariables: []*repb.Command_EnvironmentVariable{
 			{Name: "GREETING", Value: "Hello"},
@@ -244,7 +249,7 @@ func TestRun(t *testing.T) {
 	}
 	res := c.Run(ctx, cmd, wd, oci.Credentials{})
 	require.NoError(t, res.Error)
-	assert.Equal(t, "Hello world!\n", string(res.Stdout))
+	assert.Equal(t, "Hello world!\ndocker-default (enforce)", strings.TrimRight(string(res.Stdout), "\r\n\x00"))
 	assert.Empty(t, string(res.Stderr))
 	assert.Equal(t, 0, res.ExitCode)
 	assert.True(t, testfs.Exists(t, wd, "output.txt"), "output.txt should exist")
@@ -651,6 +656,7 @@ func TestCreateExecRemove(t *testing.T) {
 	buildRoot := testfs.MakeTempDir(t)
 	cacheRoot := testfs.MakeTempDir(t)
 
+	flags.Set(t, "executor.oci.apparmor_profile", "docker-default")
 	provider, err := ociruntime.NewProvider(env, buildRoot, cacheRoot)
 	require.NoError(t, err)
 	wd := testfs.MakeDirAll(t, buildRoot, "work")
@@ -671,7 +677,7 @@ func TestCreateExecRemove(t *testing.T) {
 	})
 
 	// Exec
-	cmd := &repb.Command{Arguments: []string{"sh", "-c", "cat && pwd"}}
+	cmd := &repb.Command{Arguments: []string{"sh", "-c", "cat && pwd && cat /proc/self/attr/current"}}
 	stdio := interfaces.Stdio{
 		Stdin: strings.NewReader("buildbuddy was here: "),
 	}
@@ -680,7 +686,7 @@ func TestCreateExecRemove(t *testing.T) {
 
 	assert.Equal(t, 0, res.ExitCode)
 	assert.Empty(t, string(res.Stderr))
-	assert.Equal(t, "buildbuddy was here: /buildbuddy-execroot\n", string(res.Stdout))
+	assert.Equal(t, "buildbuddy was here: /buildbuddy-execroot\ndocker-default (enforce)", strings.TrimRight(string(res.Stdout), "\r\n\x00"))
 }
 
 func TestTini_Run(t *testing.T) {
