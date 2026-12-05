@@ -69,6 +69,7 @@ import (
 	scpb "github.com/buildbuddy-io/buildbuddy/proto/scheduler"
 	ctr "github.com/google/go-containerregistry/pkg/v1"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"github.com/opencontainers/runtime-spec/specs-go/features"
 )
 
 const (
@@ -82,6 +83,7 @@ const (
 var (
 	Runtime                   = flag.String("executor.oci.runtime", "", "OCI runtime")
 	runtimeRoot               = flag.String("executor.oci.runtime_root", "", "Root directory for storage of container state (see <runtime> --help for default)")
+	apparmorProfile           = flag.String("executor.oci.apparmor_profile", "", "Name of a preloaded enforcing AppArmor profile for all OCI containers. Requires an AppArmor-capable OCI runtime. Drain and restart the executor when changing the profile.")
 	dns                       = flag.String("executor.oci.dns", "8.8.8.8", "Specifies a custom DNS server for use inside OCI containers. If set to the empty string, mount /etc/resolv.conf from the host.")
 	netPoolSize               = flag.Int("executor.oci.network_pool_size", -1, "Limit on the number of networks to be reused between containers. Setting to 0 disables pooling. Setting to -1 uses the recommended default.")
 	defaultNetworkMode        = flag.String("executor.oci.default_network_mode", "", "Default network mode: either 'bridge' or 'off'. Can be overridden per-action with the 'dockerNetwork' platform property.")
@@ -270,6 +272,36 @@ func startLxcfs(ctx context.Context, lxcfsMountDir string) (*exec.Cmd, error) {
 	return c, nil
 }
 
+// checkAppArmorProfile verifies the host profile and runtime support at startup.
+func checkAppArmorProfile(ctx context.Context, runtime, profile string) error {
+	enabled, err := os.ReadFile("/sys/module/apparmor/parameters/enabled")
+	if err != nil {
+		return fmt.Errorf("check AppArmor availability: %w", err)
+	}
+	if strings.TrimSpace(string(enabled)) != "Y" {
+		return errors.New("AppArmor is disabled")
+	}
+	profiles, err := os.ReadFile("/sys/kernel/security/apparmor/profiles")
+	if err != nil {
+		return fmt.Errorf("read loaded AppArmor profiles: %w", err)
+	}
+	if !slices.Contains(strings.Split(string(profiles), "\n"), profile+" (enforce)") {
+		return fmt.Errorf("AppArmor profile %q is not loaded in enforce mode", profile)
+	}
+	output, err := exec.CommandContext(ctx, runtime, "features").Output()
+	if err != nil {
+		return fmt.Errorf("read OCI runtime features: %w", err)
+	}
+	var supported features.Features
+	if err := json.Unmarshal(output, &supported); err != nil {
+		return fmt.Errorf("decode OCI runtime features: %w", err)
+	}
+	if supported.Linux == nil || supported.Linux.Apparmor == nil || supported.Linux.Apparmor.Enabled == nil || !*supported.Linux.Apparmor.Enabled {
+		return status.FailedPreconditionError("OCI runtime does not advertise AppArmor support")
+	}
+	return nil
+}
+
 func NewProvider(env environment.Env, buildRoot, cacheRoot string) (*provider, error) {
 	if !slices.Contains([]string{"", "bridge", "off"}, *defaultNetworkMode) {
 		return nil, fmt.Errorf("unsupported 'executor.oci.default_network_mode' setting %q", *defaultNetworkMode)
@@ -288,11 +320,6 @@ func NewProvider(env environment.Env, buildRoot, cacheRoot string) (*provider, e
 		return nil, fmt.Errorf("marshal effective OCI seccomp profile: %w", err)
 	}
 	log.Infof("Configured OCI seccomp profile source=%q additional_syscalls=%v sha256=%x", "embedded default", *seccompAdditionalSyscalls, sha256.Sum256(profileJSON))
-
-	// Enable masquerading on the host if it isn't enabled already.
-	if err := networking.EnableMasquerading(env.GetServerContext()); err != nil {
-		return nil, status.WrapError(err, "enable masquerading")
-	}
 
 	// Try to find a usable runtime if the runtime flag is not explicitly set.
 	rt := *Runtime
@@ -319,7 +346,17 @@ func NewProvider(env environment.Env, buildRoot, cacheRoot string) (*provider, e
 	if rt == "" {
 		return nil, status.FailedPreconditionError("could not find a usable container runtime in PATH")
 	}
+	if *apparmorProfile != "" {
+		if err := checkAppArmorProfile(env.GetServerContext(), rt, *apparmorProfile); err != nil {
+			return nil, err
+		}
+	}
 	log.Infof("Located OCI runtime binary at %s", rt)
+
+	// Enable masquerading on the host if it isn't enabled already.
+	if err := networking.EnableMasquerading(env.GetServerContext()); err != nil {
+		return nil, status.WrapError(err, "enable masquerading")
+	}
 
 	// Configure the tini binary path.
 	binDir := filepath.Join(buildRoot, "executor", "bin")
@@ -851,6 +888,9 @@ func (c *ociContainer) Create(ctx context.Context, workDir string) error {
 
 func (c *ociContainer) Exec(ctx context.Context, cmd *repb.Command, stdio *interfaces.Stdio) *interfaces.CommandResult {
 	args := []string{"exec", "--cwd=" + filepath.Join(c.execrootPath, cmd.GetWorkingDirectory())}
+	if *apparmorProfile != "" {
+		args = append(args, "--apparmor="+*apparmorProfile)
+	}
 	if c.lockedImage == nil {
 		return commandutil.ErrorResult(status.UnavailableError("exec called before pulling image"))
 	}
@@ -1294,8 +1334,7 @@ func (c *ociContainer) createSpec(ctx context.Context, cmd *repb.Command) (*spec
 				Effective: caps,
 				Permitted: caps,
 			},
-			// TODO: apparmor
-			ApparmorProfile: "",
+			ApparmorProfile: *apparmorProfile,
 		},
 		Root: &specs.Root{
 			Path:     c.rootfsPath(),
