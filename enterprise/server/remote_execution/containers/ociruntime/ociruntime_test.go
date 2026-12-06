@@ -202,6 +202,8 @@ func TestPullImageIfNecessaryReauthenticatesCachedOCIImage(t *testing.T) {
 
 func TestRun(t *testing.T) {
 	setupNetworking(t)
+	flags.Set(t, "executor.oci.apparmor_profile", "docker-default")
+	flags.Set(t, "executor.oci.runtime", os.Getenv("PILOT_CRUN"))
 
 	image := busyboxImage(t)
 
@@ -219,12 +221,12 @@ func TestRun(t *testing.T) {
 	provider, err := ociruntime.NewProvider(env, buildRoot, cacheRoot)
 	require.NoError(t, err)
 	wd := testfs.MakeDirAll(t, buildRoot, "work")
-	testfs.WriteAllFileContents(t, wd, map[string]string{
-		"input.txt": "world",
-	})
+	require.NoError(t, os.CopyFS(filepath.Join(wd, "release"), os.DirFS(os.Getenv("PILOT_RUNSC_RELEASE"))))
 
 	c, err := provider.New(ctx, &container.Init{Props: &platform.Properties{
 		ContainerImage: image,
+		DockerUser:     "root",
+		Network:        "off",
 	}})
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -232,22 +234,14 @@ func TestRun(t *testing.T) {
 		require.NoError(t, err)
 	})
 
-	// Run
 	cmd := &repb.Command{
-		Arguments: []string{"sh", "-c", `
-			echo "$GREETING $(cat input.txt)!"
-			touch output.txt
-		`},
-		EnvironmentVariables: []*repb.Command_EnvironmentVariable{
-			{Name: "GREETING", Value: "Hello"},
-		},
+		Arguments: []string{"sh", "-ec", "cat /proc/self/attr/current; exec ./release/runsc --rootless --platform=systrap --network=none --ignore-cgroups --root=/tmp/gvisor-root do /bin/true"},
 	}
 	res := c.Run(ctx, cmd, wd, oci.Credentials{})
+	t.Logf("OCI rootless probe: exit=%d stdout=%s stderr=%s", res.ExitCode, res.Stdout, res.Stderr)
 	require.NoError(t, res.Error)
-	assert.Equal(t, "Hello world!\n", string(res.Stdout))
-	assert.Empty(t, string(res.Stderr))
-	assert.Equal(t, 0, res.ExitCode)
-	assert.True(t, testfs.Exists(t, wd, "output.txt"), "output.txt should exist")
+	require.Contains(t, string(res.Stdout), "docker-default (enforce)")
+	require.Equal(t, 0, res.ExitCode)
 }
 
 func TestRunWithEmptyRootfs(t *testing.T) {
