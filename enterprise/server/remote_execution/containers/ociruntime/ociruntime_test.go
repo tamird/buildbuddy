@@ -236,7 +236,7 @@ func TestRun(t *testing.T) {
 
 	c, err := provider.New(ctx, &container.Init{Props: &platform.Properties{
 		ContainerImage: image,
-		DockerUser:     "root",
+		DockerUser:     "65534:65534",
 		Network:        "off",
 	}})
 	require.NoError(t, err)
@@ -248,6 +248,9 @@ func TestRun(t *testing.T) {
 	cmd := &repb.Command{
 		Arguments: []string{"sh", "-ec", `
 cat /proc/self/attr/current
+awk '/^Uid:/ { uid = ($2 == 65534 && $3 == 65534) }
+     /^Gid:/ { gid = ($2 == 65534 && $3 == 65534) }
+     END { exit !(uid && gid) }' /proc/self/status
 awk '$5 == "/gvisor-pilot-release" && $6 ~ /^ro(,|$)/ { found=1 } END { exit !found }' /proc/self/mountinfo
 exec /gvisor-pilot-release/runsc --rootless --platform=systrap --network=none \
   --ignore-cgroups --root=/tmp/gvisor-root do /bin/true
