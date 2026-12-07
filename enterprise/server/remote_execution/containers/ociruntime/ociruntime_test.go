@@ -202,8 +202,20 @@ func TestPullImageIfNecessaryReauthenticatesCachedOCIImage(t *testing.T) {
 
 func TestRun(t *testing.T) {
 	setupNetworking(t)
-	flags.Set(t, "executor.oci.apparmor_profile", "docker-default")
+	profile := os.Getenv("PILOT_APPARMOR_PROFILE")
+	require.NotEmpty(t, profile)
+	flags.Set(t, "executor.oci.apparmor_profile", profile)
 	flags.Set(t, "executor.oci.runtime", os.Getenv("PILOT_CRUN"))
+
+	release := os.Getenv("PILOT_RUNSC_RELEASE")
+	require.True(t, filepath.IsAbs(release), "the release must be staged on the host")
+	require.DirExists(t, release)
+	flags.Set(t, "executor.oci.mounts", []specs.Mount{{
+		Destination: "/gvisor-pilot-release",
+		Type:        "bind",
+		Source:      release,
+		Options:     []string{"bind", "ro", "rprivate", "nosuid", "nodev"},
+	}})
 
 	image := busyboxImage(t)
 
@@ -221,7 +233,6 @@ func TestRun(t *testing.T) {
 	provider, err := ociruntime.NewProvider(env, buildRoot, cacheRoot)
 	require.NoError(t, err)
 	wd := testfs.MakeDirAll(t, buildRoot, "work")
-	require.NoError(t, os.CopyFS(filepath.Join(wd, "release"), os.DirFS(os.Getenv("PILOT_RUNSC_RELEASE"))))
 
 	c, err := provider.New(ctx, &container.Init{Props: &platform.Properties{
 		ContainerImage: image,
@@ -235,12 +246,17 @@ func TestRun(t *testing.T) {
 	})
 
 	cmd := &repb.Command{
-		Arguments: []string{"sh", "-ec", "cat /proc/self/attr/current; exec ./release/runsc --rootless --platform=systrap --network=none --ignore-cgroups --root=/tmp/gvisor-root do /bin/true"},
+		Arguments: []string{"sh", "-ec", `
+cat /proc/self/attr/current
+awk '$5 == "/gvisor-pilot-release" && $6 ~ /^ro(,|$)/ { found=1 } END { exit !found }' /proc/self/mountinfo
+exec /gvisor-pilot-release/runsc --rootless --platform=systrap --network=none \
+  --ignore-cgroups --root=/tmp/gvisor-root do /bin/true
+`},
 	}
 	res := c.Run(ctx, cmd, wd, oci.Credentials{})
 	t.Logf("OCI rootless probe: exit=%d stdout=%s stderr=%s", res.ExitCode, res.Stdout, res.Stderr)
 	require.NoError(t, res.Error)
-	require.Contains(t, string(res.Stdout), "docker-default (enforce)")
+	require.Contains(t, string(res.Stdout), profile+" (enforce)")
 	require.Equal(t, 0, res.ExitCode)
 }
 
